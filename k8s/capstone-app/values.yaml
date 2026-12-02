@@ -1,0 +1,32 @@
+replicaCount: 2
+
+image:
+  repository: "nginx" # Injected by CI/CD via --set
+  tag: "latest"  # Injected by CI/CD via --set
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 5000
+
+ingress:
+  enabled: true
+  className: "nginx"
+  # We use a wildcard or fake host since we don't have a real domain
+  host: "capstone.local"
+
+database:
+  host: "" # Injected by CI/CD via --set
+  name: "tasks"
+  user: "postgres"
+  password: "" # Injected by CI/CD via --set
+
+# Industry standard: Resource limits prevent a single pod from crashing a node
+resources:
+  requests:
+    memory: "128Mi"
+    cpu: "100m"
+  limits:
+    memory: "256Mi"
+    cpu: "250m"
