@@ -17,7 +17,7 @@ permissions:
 # But allows cancelling in-progress app deploys if a new commit is pushed
 concurrency:
   group: capstone-global-deploy
-  cancel-in-progress: true 
+  cancel-in-progress: true
 
 env:
   AWS_REGION: ap-south-1
@@ -67,7 +67,7 @@ jobs:
           docker tag $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:latest
 
       - name: Scan Image for Vulnerabilities (Trivy)
-        uses: aquasecurity/trivy-action@v0.28.0
+        uses: aquasecurity/trivy-action@v0.35.0
         with:
           image-ref: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
           format: 'table'
