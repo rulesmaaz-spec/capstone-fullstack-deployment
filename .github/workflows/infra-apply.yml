@@ -1,0 +1,91 @@
+name: Infra Apply Pipeline
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+      - 'ansible/**'
+      - '.github/workflows/infra-apply.yml'
+
+permissions:
+  id-token: write # Required for OIDC
+  contents: read
+
+# SHARED CONCURRENCY: Prevents Infra and App from running simultaneously
+concurrency:
+  group: capstone-global-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+
+jobs:
+  provision-infra:
+    runs-on: ubuntu-latest
+    environment: infrastructure # Requires manual approval
+    defaults:
+      run:
+        working-directory: ./terraform
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.INFRA_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: infra-apply
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.5
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        env:
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_app_role_arn: ${{ secrets.APP_ROLE_ARN }}
+        run: terraform plan -out=tfplan
+
+      - name: Terraform Apply
+        env:
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_app_role_arn: ${{ secrets.APP_ROLE_ARN }}
+        run: terraform apply -auto-approve tfplan
+
+      # ==========================================
+      # PUBLISH TO SSM FOR THE APP PIPELINE
+      # ==========================================
+      - name: Publish Infrastructure Outputs to SSM
+        run: |
+          aws ssm put-parameter --name /capstone/ecr_url \
+            --value "$(terraform output -raw ecr_repository_url)" --type String --overwrite
+          aws ssm put-parameter --name /capstone/rds_endpoint \
+            --value "$(terraform output -raw rds_endpoint)" --type String --overwrite
+          aws ssm put-parameter --name /capstone/cluster_name \
+            --value "$(terraform output -raw eks_cluster_name)" --type String --overwrite
+
+      # ==========================================
+      # CONFIGURE CLUSTER WITH ANSIBLE
+      # ==========================================
+      - name: Install Ansible and Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ansible
+          ansible-galaxy collection install -r ../ansible/requirements.yml
+
+      - name: Run Ansible Playbook (Ingress & Metrics)
+        working-directory: ./ # Move to root for ansible folder
+        run: ansible-playbook ./ansible/configure_cluster.yml

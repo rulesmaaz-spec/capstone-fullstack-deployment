@@ -1,0 +1,107 @@
+name: App Deploy Pipeline
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'k8s/**'
+      - '.github/workflows/app-deploy.yml'
+
+permissions:
+  id-token: write
+  contents: read
+
+# Uses the SAME global group to prevent race conditions with Infra
+# But allows cancelling in-progress app deploys if a new commit is pushed
+concurrency:
+  group: capstone-global-deploy
+  cancel-in-progress: true 
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: capstone-app
+
+jobs:
+  build-scan-deploy:
+    runs-on: ubuntu-latest
+    environment: production # Requires manual approval
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.APP_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: app-deploy
+
+      - name: Read Infrastructure Outputs from SSM
+        run: |
+          echo "ECR_URL=$(aws ssm get-parameter --name /capstone/ecr_url --query Parameter.Value --output text)" >> $GITHUB_ENV
+          echo "RDS_ENDPOINT=$(aws ssm get-parameter --name /capstone/rds_endpoint --query Parameter.Value --output text)" >> $GITHUB_ENV
+          echo "CLUSTER_NAME=$(aws ssm get-parameter --name /capstone/cluster_name --query Parameter.Value --output text)" >> $GITHUB_ENV
+
+      # ==========================================
+      # SECURITY & BUILD
+      # ==========================================
+      - name: Lint Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: app/Dockerfile
+          failure-threshold: error
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker Image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG ./app
+          docker tag $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:latest
+
+      - name: Scan Image for Vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          format: 'table'
+          exit-code: '1' # Fail pipeline on critical/high vulnerabilities
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Push Image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker push $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG
+          docker push $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:latest
+
+      # ==========================================
+      # DEPLOYMENT (Helm)
+      # ==========================================
+      - name: Update Kubeconfig
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.CLUSTER_NAME }}
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Deploy via Helm
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          helm upgrade --install capstone-release ./k8s/capstone-app \
+            --set image.repository=${{ env.ECR_URL }} \
+            --set image.tag=$IMAGE_TAG \
+            --set database.host=${{ env.RDS_ENDPOINT }} \
+            --set database.password=$DB_PASSWORD \
+            --wait \
+            --timeout 5m

@@ -82,7 +82,7 @@ resource "aws_iam_role" "app_role" {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
         }
         StringLike = {
-          "token.actions.githubusercontent.com:sub" = "repo:YOUR_GITHUB_USERNAME/YOUR_REPO_NAME:environment:production"
+          "token.actions.githubusercontent.com:sub" = "repo:rulesmaaz-spec/capstone-fullstack-deployment:environment:production"
         }
       }
     }]
