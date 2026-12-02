@@ -48,6 +48,25 @@ jobs:
       - name: Terraform Init
         run: terraform init
 
+      # ==========================================
+      # CLEAN UP K8S-CREATED AWS RESOURCES FIRST
+      # ==========================================
+      - name: Delete Kubernetes load balancers
+        continue-on-error: true
+        run: |
+          CLUSTER=capstone-eks
+          aws eks update-kubeconfig --name $CLUSTER --region $AWS_REGION || exit 0
+
+          # Remove Helm releases (replace with your actual release/namespace)
+          helm list -A -q | xargs -r -n1 -I{} sh -c 'helm uninstall {} -n $(helm list -A | awk "\$1==\"{}\" {print \$2}")' || true
+
+          # Remove anything that creates AWS load balancers
+          kubectl delete ingress --all -A --ignore-not-found --timeout=120s || true
+          kubectl delete svc --all-namespaces --field-selector spec.type=LoadBalancer --ignore-not-found --timeout=120s || true
+
+          # Give the controller time to actually delete the ALB/NLB
+          sleep 120
+
       - name: Terraform Destroy
         env:
           TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
