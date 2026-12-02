@@ -40,6 +40,12 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: infra-apply
 
+      - name: Debug OIDC Token
+        run: |
+          echo "ACTIONS_ID_TOKEN_REQUEST_URL is: $ACTIONS_ID_TOKEN_REQUEST_URL"
+          # This is a simplified way to view the claims; in practice, you'd need a script.
+          # A simpler method is to check the AWS CloudTrail logs for the AssumeRoleWithWebIdentity event.
+
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
