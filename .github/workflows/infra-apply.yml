@@ -87,11 +87,19 @@ jobs:
       # ==========================================
       # CONFIGURE CLUSTER WITH ANSIBLE
       # ==========================================
-      - name: Install Ansible and Dependencies
+      - name: Install Ansible and Kubernetes Python Library
         run: |
-          sudo apt-get update && sudo apt-get install -y ansible
-          ansible-galaxy collection install -r ../ansible/requirements.yml
+          # Install pipx if not present (GitHub runners usually have it)
+          sudo apt-get update && sudo apt-get install -y pipx
+
+          # Install ansible-core into its own isolated environment
+          pipx install ansible-core
+
+          # Inject the kubernetes library into the SAME environment
           pipx inject ansible-core kubernetes
+
+          # Install the required Ansible collection
+          ansible-galaxy collection install -r ../ansible/requirements.yml
 
       - name: Run Ansible Playbook (Ingress & Metrics)
         working-directory: ./ # Move to root for ansible folder
