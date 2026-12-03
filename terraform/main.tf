@@ -93,7 +93,7 @@ module "eks" {
     }
   }
 }
-
+# Get eror in kubectl server authentications
 # ============================================
 # 4. RDS (PostgreSQL Database)
 # ============================================
