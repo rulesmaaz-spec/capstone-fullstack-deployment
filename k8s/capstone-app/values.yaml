@@ -14,7 +14,7 @@ ingress:
   enabled: true
   className: "nginx"
   # We use a wildcard or fake host since we don't have a real domain
-  host: "capstone.local"
+  host: ""
 
 database:
   host: "" # Injected by CI/CD via --set
