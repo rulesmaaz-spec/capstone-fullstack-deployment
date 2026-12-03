@@ -97,6 +97,9 @@ jobs:
       - name: Update Kubeconfig
         run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.CLUSTER_NAME }}
 
+      - name: Test kubectl connectivity          #For checking the connection of nodes
+        run: kubectl get nodes
+
       - name: Setup Helm
         uses: azure/setup-helm@v4
 
