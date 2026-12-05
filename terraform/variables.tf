@@ -15,3 +15,8 @@ variable "app_role_arn" {
   description = "IAM Role ARN for the app pipeline to access EKS"
   type        = string
 }
+
+variable "infra_role_arn" {
+  description = "IAM Role ARN for the infra pipeline"
+  type        = string
+}

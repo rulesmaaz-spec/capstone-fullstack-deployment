@@ -80,6 +80,7 @@ module "eks" {
 
   # Grant the GitHub App Role access to this cluster
   access_entries = {
+#1. Give the App pipeline
     github_app = {
       principal_arn = var.app_role_arn
       policy_associations = {
@@ -91,8 +92,20 @@ module "eks" {
         }
       }
     }
-  }
-}
+
+# 2. Give the Infra pipeline access (NEW)
+    github_infra = {
+      principal_arn = var.infra_role_arn
+      policy_associations = {
+        admin = {
+          policy_arn = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          access_scope = { 
+            type = "cluster"
+          }
+        }
+      }
+    }
+ }
 # Get eror in kubectl server authentications
 # ============================================
 # 4. RDS (PostgreSQL Database)
