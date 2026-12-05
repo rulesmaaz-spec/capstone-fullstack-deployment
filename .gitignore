@@ -17,3 +17,8 @@ crash.*.log
 .env.*
 secrets/
 *.pem
+
+
+
+
+documentation-for-me
