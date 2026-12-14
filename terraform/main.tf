@@ -106,14 +106,14 @@ module "eks" {
       }
     }
 
-   # 3.
-   local_admin = {
-     principal_arn = "arn:aws:iam::908252070469:user/admin-mohammad"
-     policy_associations = {
-       admin = {
-         policy_arn = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
-         access_scope = { 
-           type = "cluster"
+    # 3.
+    local_admin = {
+      principal_arn = "arn:aws:iam::908252070469:user/admin-mohammad"
+      policy_associations = {
+        admin = {
+          policy_arn = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          access_scope = {
+            type = "cluster"
           }
         }
       }
