@@ -18,9 +18,13 @@ ingress:
 
 database:
   host: "" # Injected by CI/CD via --set
-  name: "tasks"
+  name: "shortener"
   user: "postgres"
   password: "" # Injected by CI/CD via --set
+
+cache:
+  ttl: "300"
+  rateLimit: "30"
 
 # Industry standard: Resource limits prevent a single pod from crashing a node
 resources:

@@ -105,6 +105,19 @@ module "eks" {
         }
       }
     }
+
+   # 3.
+   local_admin = {
+     principal_arn = "arn:aws:iam::908252070469:user/admin-mohammad"
+     policy_associations = {
+       admin = {
+         policy_arn = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+         access_scope = { 
+           type = "cluster"
+          }
+        }
+      }
+    }
   }
 }
 # Get eror in kubectl server authentications
@@ -135,7 +148,7 @@ resource "aws_db_instance" "postgres" {
   engine_version         = "15"
   instance_class         = "db.t3.micro"
   allocated_storage      = 20
-  db_name                = "tasks"
+  db_name                = "shortener"
   username               = "postgres"
   password               = var.db_password
   db_subnet_group_name   = aws_db_subnet_group.db_subnets.name

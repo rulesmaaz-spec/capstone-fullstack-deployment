@@ -14,6 +14,7 @@ provider "aws" {
 # 1. Remote State Storage (S3 + DynamoDB)
 resource "aws_s3_bucket" "tf_state" {
   bucket = "capstone-tfstate-${data.aws_caller_identity.current.account_id}"
+  force_destroy = true
 }
 
 resource "aws_s3_bucket_versioning" "tf_state_versioning" {

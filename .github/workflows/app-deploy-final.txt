@@ -1,0 +1,258 @@
+name: App Deploy Pipeline
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'k8s/**'
+      - '.github/workflows/app-deploy.yml'
+
+permissions:
+  id-token: write
+  contents: read
+
+# Same global group as the infra pipeline (prevents race conditions).
+# cancel-in-progress is false so a running Helm deploy is never cut in half.
+concurrency:
+  group: capstone-global-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: capstone-app
+
+jobs:
+  # ==========================================================
+  # JOB 1: Build -> Scan -> Save proof   (NO AWS access at all)
+  # ==========================================================
+  build-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Lint Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: app/Dockerfile
+          failure-threshold: error
+
+      - name: Build Docker Image (local only)
+        run: docker build -t ${{ env.ECR_REPOSITORY }}:${{ github.sha }} ./app
+
+      # exit-code 1 = block the pipeline on CRITICAL/HIGH findings
+      - name: Scan Image for Vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          image-ref: ${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          format: 'table'
+          output: 'trivy-report.txt'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+
+      # always() = keep the proof even when the scan fails
+      - name: Save Trivy Report (proof)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report-${{ github.sha }}
+          path: trivy-report.txt
+          retention-days: 90
+
+      # Only reached if the scan PASSED. The exact scanned image is handed
+      # to the deploy job, so what gets pushed is what was scanned.
+      - name: Export scanned image
+        run: docker save ${{ env.ECR_REPOSITORY }}:${{ github.sha }} | gzip > image.tar.gz
+
+      - name: Upload scanned image (for deploy job)
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ github.sha }}
+          path: image.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  # ==========================================================
+  # JOB 2: Email "approval needed" (scan report attached)
+  # ==========================================================
+  notify-approval:
+    needs: build-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Trivy Report
+        uses: actions/download-artifact@v4
+        with:
+          name: trivy-report-${{ github.sha }}
+
+      - name: Send Approval Request Mail
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          to: ${{ secrets.MAIL_TO }}
+          from: "Capstone CI/CD <${{ secrets.MAIL_USERNAME }}>"
+          subject: "⏳ Approval needed: deploy ${{ github.sha }}"
+          body: |
+            Build and security scan passed. Nothing has been pushed to AWS yet.
+            Waiting for your approval to push the image and deploy.
+
+            Repo:    ${{ github.repository }}
+            Commit:  ${{ github.sha }}
+            Author:  ${{ github.actor }}
+
+            Review and approve here:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            The Trivy scan report is attached.
+          attachments: trivy-report.txt
+
+  # ==========================================================
+  # JOB 3: Push + Deploy (pauses until a reviewer approves).
+  # Runs under environment "production", which is exactly what
+  # the existing IAM role trusts, so no IAM changes are needed.
+  # ==========================================================
+  deploy:
+    needs: [build-scan, notify-approval]
+    runs-on: ubuntu-latest
+    environment: production # Required reviewers = manual approval
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.APP_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: app-deploy
+
+      - name: Download scanned image
+        uses: actions/download-artifact@v4
+        with:
+          name: image-${{ github.sha }}
+
+      - name: Load scanned image
+        run: gunzip -c image.tar.gz | docker load
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push Image to ECR (SHA tag only)
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker tag ${{ env.ECR_REPOSITORY }}:$IMAGE_TAG $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG
+          docker push $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG
+
+      - name: Read Infrastructure Outputs from SSM
+        run: |
+          RDS_RAW=$(aws ssm get-parameter --name /capstone/rds_endpoint --query Parameter.Value --output text)
+          echo "ECR_URL=$(aws ssm get-parameter --name /capstone/ecr_url --query Parameter.Value --output text)" >> $GITHUB_ENV
+          # Strip ":5432" if present, so this works with the old and the new SSM value
+          echo "RDS_ENDPOINT=${RDS_RAW%%:*}" >> $GITHUB_ENV
+          echo "CLUSTER_NAME=$(aws ssm get-parameter --name /capstone/cluster_name --query Parameter.Value --output text)" >> $GITHUB_ENV
+
+      - name: Update Kubeconfig
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.CLUSTER_NAME }}
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      # --atomic = automatic rollback if the deploy itself fails
+      - name: Deploy via Helm
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          helm upgrade --install capstone-release ./k8s/capstone-app \
+            --set image.repository=${{ env.ECR_URL }} \
+            --set image.tag=$IMAGE_TAG \
+            --set database.host=${{ env.RDS_ENDPOINT }} \
+            --set database.password=$DB_PASSWORD \
+            --atomic \
+            --wait \
+            --timeout 5m
+
+      # Real test through the ingress load balancer: is the app AND its Redis/DB healthy?
+      - name: Smoke test
+        id: smoke
+        run: |
+          HOST=$(kubectl get ingress capstone-release-capstone-app -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          echo "Testing http://$HOST/health"
+          curl -fsS --retry 12 --retry-delay 10 --retry-all-errors "http://$HOST/health" | tee /dev/stderr | jq -e '.status == "ok"'
+
+      # Helm succeeded but the app is broken -> go back to the previous release
+      - name: Rollback if smoke test failed
+        if: failure() && steps.smoke.outcome == 'failure'
+        run: helm rollback capstone-release --wait --timeout 3m || echo "No previous release to roll back to"
+
+  # ==========================================================
+  # JOB 4a: Success mail
+  # ==========================================================
+  notify-success:
+    needs: deploy
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Success Mail
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          to: ${{ secrets.MAIL_TO }}
+          from: "Capstone CI/CD <${{ secrets.MAIL_USERNAME }}>"
+          subject: "✅ Deploy SUCCESS: ${{ github.repository }}"
+          body: |
+            Deployment finished and the smoke test passed.
+
+            Commit:  ${{ github.sha }}
+            Author:  ${{ github.actor }}
+            Region:  ${{ env.AWS_REGION }}
+
+            Run details:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  # ==========================================================
+  # JOB 4b: Failure alert mail (any earlier job failed)
+  # ==========================================================
+  notify-failure:
+    needs: [build-scan, notify-approval, deploy]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Failure Alert Mail
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          to: ${{ secrets.MAIL_TO }}
+          from: "Capstone CI/CD <${{ secrets.MAIL_USERNAME }}>"
+          subject: "🚨 Pipeline FAILED: ${{ github.repository }}"
+          priority: high
+          body: |
+            The pipeline failed. If the deploy or the smoke test failed, the previous
+            release was restored automatically (Helm --atomic / helm rollback).
+
+            Build/scan: ${{ needs.build-scan.result }}
+            Deploy:     ${{ needs.deploy.result }}
+
+            Commit:  ${{ github.sha }}
+            Author:  ${{ github.actor }}
+
+            Check the logs:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
