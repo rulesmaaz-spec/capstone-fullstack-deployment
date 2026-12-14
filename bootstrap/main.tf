@@ -56,7 +56,7 @@ resource "aws_iam_role" "infra_role" {
         }
         StringLike = {
           # our GitHub repo 
-          "token.actions.githubusercontent.com:sub" = "repo:rulesmaaz-spec/capstone-fullstack-deployment:environment:infrastructure"
+          "token.actions.githubusercontent.com:sub" = "repo:rulesmaaz-spec*/capstone-fullstack-deployment*:environment:infrastructure"
         }
       }
     }]
@@ -83,7 +83,7 @@ resource "aws_iam_role" "app_role" {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
         }
         StringLike = {
-          "token.actions.githubusercontent.com:sub" = "repo:rulesmaaz-spec/capstone-fullstack-deployment:environment:production"
+          "token.actions.githubusercontent.com:sub" = "repo:rulesmaaz-spec*/capstone-fullstack-deployment*:environment:production"
         }
       }
     }]
