@@ -7,8 +7,9 @@ import time
 from urllib.parse import urlparse
 
 import psycopg2
+from psycopg2 import pool
 import redis
-from flask import Flask, abort, jsonify, redirect, render_template_string, request
+from flask import Flask, abort, g, jsonify, redirect, render_template_string, request
 
 app = Flask(__name__)
 
@@ -49,7 +50,7 @@ for _ in range(10):
         time.sleep(2)
 
 # ---------------------------------------------------------------------------
-# PostgreSQL — lazy connect with reconnect-on-demand
+# PostgreSQL — thread-safe connection pool, one per Gunicorn worker
 # ---------------------------------------------------------------------------
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS links (
@@ -68,14 +69,19 @@ CREATE TABLE IF NOT EXISTS clicks (
 CREATE INDEX IF NOT EXISTS idx_clicks_code ON clicks (code);
 """
 
-_conn = None
+db_pool = None
 
 
-def get_db():
-    """Return a live connection, reconnecting (and re-initialising schema) if needed."""
-    global _conn
-    if _conn is None or _conn.closed:
-        _conn = psycopg2.connect(
+def _init_pool_once():
+    """Create the pool (once per worker) and ensure the schema exists."""
+    global db_pool
+    if db_pool is not None:
+        return db_pool
+
+    try:
+        p = pool.ThreadedConnectionPool(
+            minconn=1,
+            maxconn=5,
             host=DB_HOST,
             port=int(DB_PORT),
             dbname=DB_NAME,
@@ -83,20 +89,82 @@ def get_db():
             password=DB_PASSWORD,
             connect_timeout=5,
         )
-        with _conn.cursor() as cur:
-            cur.execute(SCHEMA)
-        _conn.commit()
-    return _conn
+    except Exception as e:
+        print(f"[DB] pool init failed: {e}", flush=True)
+        return None
 
-
-# Try to connect at startup, but tolerate a slow database
-for _ in range(10):
     try:
-        get_db()
-        break
-    except psycopg2.Error as e:
-        print(f"[DB] Startup connect failed: {e}", flush=True)
-        time.sleep(2)
+        conn = p.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(SCHEMA)
+            conn.commit()
+        finally:
+            p.putconn(conn)
+    except Exception as e:
+        print(f"[DB] schema init failed: {e}", flush=True)
+
+    db_pool = p
+    return db_pool
+
+
+def init_pool(retries=10, delay=2):
+    for _ in range(retries):
+        if _init_pool_once() is not None:
+            return
+        time.sleep(delay)
+    print("[DB] pool unavailable after retries — will lazily retry per request", flush=True)
+
+
+init_pool()
+
+
+def require_db():
+    """Return this request's connection or abort with 503 if the DB is down."""
+    conn = getattr(g, "db_conn", None)
+    if conn is None or conn.closed:
+        abort(503)
+    return conn
+
+
+@app.before_request
+def _acquire_db():
+    """Check out a dedicated connection for this request."""
+    if db_pool is None:
+        _init_pool_once()
+    if db_pool is None:
+        g.db_conn = None
+        return
+    try:
+        conn = db_pool.getconn()
+    except Exception as e:
+        print(f"[DB] getconn failed: {e}", flush=True)
+        g.db_conn = None
+        return
+    g.db_conn = conn
+
+
+@app.teardown_request
+def _release_db(exc):
+    """Return the connection to the pool, cleaning up transaction state."""
+    conn = getattr(g, "db_conn", None)
+    g.db_conn = None
+    if conn is None or db_pool is None:
+        return
+    try:
+        if conn.closed:
+            db_pool.putconn(conn, close=True)
+            return
+        # Always clear any open transaction (commit already happened in routes
+        # that write). rollback on an idle connection is a cheap no-op.
+        try:
+            conn.rollback()
+            db_pool.putconn(conn)
+        except Exception:
+            db_pool.putconn(conn, close=True)
+    except Exception as e:
+        print(f"[DB] putconn failed: {e}", flush=True)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -156,7 +224,8 @@ def get_link(code: str):
         except redis.RedisError:
             pass
 
-    with get_db().cursor() as cur:
+    conn = require_db()
+    with conn.cursor() as cur:
         cur.execute("SELECT code, url, created_at FROM links WHERE code = %s", (code,))
         row = cur.fetchone()
 
@@ -174,23 +243,25 @@ def get_link(code: str):
 
 def record_click(code: str) -> None:
     """Durable click log in Postgres + fast leaderboard update in Redis."""
-    try:
-        conn = get_db()
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO clicks (code, user_agent, referrer) VALUES (%s, %s, %s)",
-                (
-                    code,
-                    (request.headers.get("User-Agent") or "")[:300],
-                    (request.headers.get("Referer") or "")[:300],
-                ),
-            )
-        conn.commit()
-    except psycopg2.Error:
+    conn = getattr(g, "db_conn", None)
+    if conn is not None:
         try:
-            get_db().rollback()
-        except psycopg2.Error:
-            pass
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO clicks (code, user_agent, referrer) VALUES (%s, %s, %s)",
+                    (
+                        code,
+                        (request.headers.get("User-Agent") or "")[:300],
+                        (request.headers.get("Referer") or "")[:300],
+                    ),
+                )
+            conn.commit()
+        except psycopg2.Error as e:
+            print(f"[DB] record_click failed: {e}", flush=True)
+            try:
+                conn.rollback()
+            except psycopg2.Error:
+                pass
 
     if cache is not None:
         try:
@@ -204,7 +275,7 @@ def record_click(code: str) -> None:
 # ---------------------------------------------------------------------------
 @app.route("/")
 def index():
-    conn = get_db()
+    conn = require_db()
     with conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM links")
         total_links = cur.fetchone()[0]
@@ -252,7 +323,7 @@ def shorten():
     if not is_valid_url(url):
         return jsonify({"error": "a valid http(s) URL is required"}), 400
 
-    conn = get_db()
+    conn = require_db()
     with conn.cursor() as cur:
         # Idempotent: the same URL always returns the same code.
         cur.execute("SELECT code FROM links WHERE url = %s LIMIT 1", (url,))
@@ -270,6 +341,13 @@ def shorten():
                     break
                 except psycopg2.errors.UniqueViolation:
                     conn.rollback()   # collision — try another code
+                except psycopg2.Error as e:
+                    print(f"[DB] insert failed: {e}", flush=True)
+                    try:
+                        conn.rollback()
+                    except psycopg2.Error:
+                        pass
+                    return jsonify({"error": "database error"}), 503
             if code is None:
                 return jsonify({"error": "could not allocate a code, try again"}), 500
 
@@ -290,7 +368,7 @@ def follow(code):
 
 @app.route("/stats/<code>")
 def stats(code):
-    conn = get_db()
+    conn = require_db()
     with conn.cursor() as cur:
         cur.execute("SELECT code, url, created_at FROM links WHERE code = %s", (code,))
         row = cur.fetchone()
@@ -321,7 +399,7 @@ def stats(code):
 @app.route("/links/<code>", methods=["DELETE"])
 def delete_link(code):
     """Demonstrates cache invalidation — the hard part of caching."""
-    conn = get_db()
+    conn = require_db()
     with conn.cursor() as cur:
         cur.execute("DELETE FROM clicks WHERE code = %s", (code,))
         cur.execute("DELETE FROM links WHERE code = %s RETURNING code", (code,))
@@ -371,12 +449,14 @@ def health():
             pass
 
     db_ok = False
-    try:
-        with get_db().cursor() as cur:
-            cur.execute("SELECT 1 FROM links LIMIT 1")
-        db_ok = True
-    except Exception:
-        pass
+    conn = getattr(g, "db_conn", None)
+    if conn is not None and not conn.closed:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM links LIMIT 1")
+            db_ok = True
+        except Exception:
+            pass
 
     ok = cache_ok and db_ok
     return jsonify({
