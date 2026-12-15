@@ -13,20 +13,92 @@ permissions:
   id-token: write
   contents: read
 
-# Uses the SAME global group to prevent race conditions with Infra
-# But allows cancelling in-progress app deploys if a new commit is pushed
+# Shared concurrency group with infra pipelines to prevent race conditions.
+# Do not cancel an in-progress deployment half-way through Helm.
 concurrency:
   group: capstone-global-deploy
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   AWS_REGION: ap-south-1
   ECR_REPOSITORY: capstone-app
 
 jobs:
-  build-scan-deploy:
+  # ==========================================================
+  # JOB 1: Lint -> Build -> Trivy Scan -> Save Proof (No AWS access)
+  # ==========================================================
+  build-scan:
     runs-on: ubuntu-latest
-    environment: production # Requires manual approval
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Lint Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: app/Dockerfile
+          failure-threshold: error
+
+      - name: Build Docker Image (local only)
+        run: docker build -t ${{ env.ECR_REPOSITORY }}:${{ github.sha }} ./app
+
+      # Block the pipeline on CRITICAL or HIGH vulnerabilities
+      - name: Scan Image for Vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          image-ref: ${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          format: 'table'
+          output: 'trivy-report.txt'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+
+      # Proof 1: Visible directly in the Actions UI Step Summary
+      - name: Publish Trivy Report to Step Summary
+        if: always()
+        run: |
+          echo "## 🛡️ Trivy Security Scan Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+          echo "| Repository | \`${{ github.repository }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Commit | \`${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Image | \`${{ env.ECR_REPOSITORY }}:${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```text' >> $GITHUB_STEP_SUMMARY
+          cat trivy-report.txt >> $GITHUB_STEP_SUMMARY || echo "No report generated" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      # Proof 2: Downloadable .txt artifact retained for 90 days
+      - name: Save Trivy Report (proof artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report-${{ github.sha }}
+          path: trivy-report.txt
+          retention-days: 90
+
+      # Only reached if scan passed. Save exact scanned image for deploy job.
+      - name: Export scanned image
+        run: docker save ${{ env.ECR_REPOSITORY }}:${{ github.sha }} | gzip > image.tar.gz
+
+      - name: Upload scanned image (for deploy job)
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ github.sha }}
+          path: image.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  # ==========================================================
+  # JOB 2: Push & Deploy (Pauses for manual approval via GitHub Environment)
+  # GitHub automatically sends approval emails to required reviewers.
+  # ==========================================================
+  deploy:
+    needs: [build-scan]
+    runs-on: ubuntu-latest
+    environment: production # Configure required reviewers in GitHub Settings
 
     steps:
       - name: Checkout Code
@@ -39,78 +111,42 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: app-deploy
 
-      - name: Debug OIDC Token
-        run: |
-          echo "ACTIONS_ID_TOKEN_REQUEST_URL is: $ACTIONS_ID_TOKEN_REQUEST_URL"
-          TOKEN=$(curl -sH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r '.value')
-          echo "Decoded token:"
-          echo $TOKEN | cut -d '.' -f 2 | base64 -d 2>/dev/null | jq .
-
-      - name: Read Infrastructure Outputs from SSM
-        run: |
-          echo "ECR_URL=$(aws ssm get-parameter --name /capstone/ecr_url --query Parameter.Value --output text)" >> $GITHUB_ENV
-          echo "RDS_ENDPOINT=$(aws ssm get-parameter --name /capstone/rds_endpoint --query Parameter.Value --output text)" >> $GITHUB_ENV
-          echo "CLUSTER_NAME=$(aws ssm get-parameter --name /capstone/cluster_name --query Parameter.Value --output text)" >> $GITHUB_ENV
-
-      # ==========================================
-      # SECURITY & BUILD
-      # ==========================================
-      - name: Lint Dockerfile (Hadolint)
-        uses: hadolint/hadolint-action@v3.1.0
+      - name: Download scanned image
+        uses: actions/download-artifact@v4
         with:
-          dockerfile: app/Dockerfile
-          failure-threshold: error
+          name: image-${{ github.sha }}
+
+      - name: Load scanned image
+        run: gunzip -c image.tar.gz | docker load
 
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Build Docker Image
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
-        run: |
-          docker build -t $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG ./app
-          docker tag $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:latest
-
-      - name: Scan Image for Vulnerabilities (Trivy)
-        uses: aquasecurity/trivy-action@v0.35.0
-        with:
-          image-ref: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
-          format: 'table'
-          exit-code: '0' # Fail pipeline on critical and high vulnerabilities
-          ignore-unfixed: true
-          vuln-type: 'os,library'
-          severity: 'CRITICAL,HIGH'
 
       - name: Push Image to ECR
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
+          docker tag ${{ env.ECR_REPOSITORY }}:$IMAGE_TAG $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG
           docker push $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG
-          docker push $ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:latest
-      # ==========================================
-      # DEPLOYMENT (Helm)
-      # ==========================================
+
+      - name: Read Infrastructure Outputs from SSM
+        run: |
+          RDS_RAW=$(aws ssm get-parameter --name /capstone/rds_endpoint --query Parameter.Value --output text)
+          echo "ECR_URL=$(aws ssm get-parameter --name /capstone/ecr_url --query Parameter.Value --output text)" >> $GITHUB_ENV
+          # Strip ":5432" safely if present
+          echo "RDS_ENDPOINT=${RDS_RAW%%:*}" >> $GITHUB_ENV
+          echo "CLUSTER_NAME=$(aws ssm get-parameter --name /capstone/cluster_name --query Parameter.Value --output text)" >> $GITHUB_ENV
+
       - name: Update Kubeconfig
         run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.CLUSTER_NAME }}
-
-      - name: Verify AWS Identity                  #For showing the active role
-        run: aws sts get-caller-identity
-
-      - name: Show kubeconfig                     # For cheking right role ARN (DEBUGGING)
-        run: cat ~/.kube/config
-
-      - name: Test kubectl connectivity          #For checking the connection of nodes (DEBUGGING)
-        run: kubectl get nodes
-
-#      - name: Show kubeconfig                     # For cheking right role ARN (DEBUGGING)
-#        run: cat ~/.kube/config
 
       - name: Setup Helm
         uses: azure/setup-helm@v4
 
+      # --atomic: automatic rollback if Helm deploy fails
+      # --set-string: safely handles special characters in password
       - name: Deploy via Helm
         env:
           IMAGE_TAG: ${{ github.sha }}
@@ -120,6 +156,20 @@ jobs:
             --set image.repository=${{ env.ECR_URL }} \
             --set image.tag=$IMAGE_TAG \
             --set database.host=${{ env.RDS_ENDPOINT }} \
-            --set database.password=$DB_PASSWORD \
+            --set-string database.password="$DB_PASSWORD" \
+            --atomic \
             --wait \
             --timeout 5m
+
+      # Verify both app + Redis + PostgreSQL are healthy through Ingress
+      - name: Smoke test
+        id: smoke
+        run: |
+          HOST=$(kubectl get ingress capstone-release-capstone-app -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          echo "Testing http://$HOST/health"
+          curl -fsS --retry 12 --retry-delay 10 --retry-all-errors "http://$HOST/health" | tee /dev/stderr | jq -e '.status == "ok"'
+
+      # Roll back if Helm succeeded but smoke test failed
+      - name: Rollback if smoke test failed
+        if: failure() && steps.smoke.outcome == 'failure'
+        run: helm rollback capstone-release --wait --timeout 3m || echo "No previous release to roll back to"
